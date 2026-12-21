@@ -13,6 +13,12 @@
 // IDXGISwapChain4					1.5
 
 #include <d3d11_1.h>
+#include <commctrl.h>
+#include <cstdint>
+#include <string.h>
+#pragma comment(lib, "Comctl32.lib")
+
+#include "Input.h"
 
 #include "HookedDXGI.h"
 #include "HackerDXGI.h"
@@ -22,6 +28,322 @@
 #include "util.h"
 #include "D3D11Wrapper.h"
 
+
+// ============================================================================
+// Game Window Keyboard and Mouse Input Subclass
+// ============================================================================
+
+static constexpr UINT_PTR GAME_INPUT_SUBCLASS_ID = 0x584D4D49;
+
+static bool forwarded_keys[256] = {};
+static bool captured_keys[256] = {};
+
+// Mouse buttons use the same forwarded/captured pairing as keyboard keys so an
+// UP event reaches the game if its DOWN was delivered before blocking began.
+static bool forwarded_mouse_buttons[5] = {};
+static bool captured_mouse_buttons[5] = {};
+
+static int GetMouseButtonIndex(UINT uMsg, WPARAM wParam, bool* isDown)
+{
+	switch (uMsg)
+	{
+	case WM_LBUTTONDOWN:
+	case WM_LBUTTONDBLCLK:
+		*isDown = true;
+		return 0;
+
+	case WM_LBUTTONUP:
+		*isDown = false;
+		return 0;
+
+	case WM_RBUTTONDOWN:
+	case WM_RBUTTONDBLCLK:
+		*isDown = true;
+		return 1;
+
+	case WM_RBUTTONUP:
+		*isDown = false;
+		return 1;
+
+	case WM_MBUTTONDOWN:
+	case WM_MBUTTONDBLCLK:
+		*isDown = true;
+		return 2;
+
+	case WM_MBUTTONUP:
+		*isDown = false;
+		return 2;
+
+	case WM_XBUTTONDOWN:
+	case WM_XBUTTONDBLCLK:
+		*isDown = true;
+		return HIWORD(wParam) == XBUTTON1 ? 3 :
+			(HIWORD(wParam) == XBUTTON2 ? 4 : -1);
+
+	case WM_XBUTTONUP:
+		*isDown = false;
+		return HIWORD(wParam) == XBUTTON1 ? 3 :
+			(HIWORD(wParam) == XBUTTON2 ? 4 : -1);
+
+	default:
+		return -1;
+	}
+}
+
+static bool IsMouseMotionMessage(UINT uMsg)
+{
+	switch (uMsg)
+	{
+	case WM_MOUSEMOVE:
+	case WM_MOUSEHOVER:
+	case WM_MOUSELEAVE:
+	case WM_NCMOUSEMOVE:
+	case WM_NCMOUSELEAVE:
+		return true;
+
+	default:
+		return false;
+	}
+}
+
+static bool IsScrollMessage(UINT uMsg)
+{
+	return uMsg == WM_MOUSEWHEEL || uMsg == WM_MOUSEHWHEEL;
+}
+
+static bool IsRawInputBlocked(LPARAM lParam, uint32_t block_mask)
+{
+	RAWINPUTHEADER header = {};
+	UINT header_size = sizeof(header);
+
+	const UINT header_result = GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_HEADER, &header, &header_size, sizeof(RAWINPUTHEADER));
+
+	if (header_result == static_cast<UINT>(-1))
+		return false;
+
+	if (header.dwType == RIM_TYPEKEYBOARD)
+		return (block_mask & GAME_INPUT_BLOCK_KEYBOARD) != 0;
+
+	if (header.dwType == RIM_TYPEHID)
+		return (block_mask & GAME_INPUT_BLOCK_ALL) == GAME_INPUT_BLOCK_ALL;
+
+	if (header.dwType != RIM_TYPEMOUSE)
+		return false;
+
+	const uint32_t mouse_block_mask = GAME_INPUT_BLOCK_MOUSE | GAME_INPUT_BLOCK_MOUSE_BUTTONS | GAME_INPUT_BLOCK_SCROLL;
+	if (!(block_mask & mouse_block_mask))
+		return false;
+
+	RAWINPUT raw = {};
+	UINT raw_size = sizeof(raw);
+	const UINT raw_result = GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, &raw, &raw_size, sizeof(RAWINPUTHEADER));
+
+	if (raw_result == static_cast<UINT>(-1) || raw.header.dwType != RIM_TYPEMOUSE)
+		return false;
+
+	const RAWMOUSE& mouse = raw.data.mouse;
+	const USHORT button_flags = mouse.usButtonFlags;
+	const USHORT all_button_flags =
+		RI_MOUSE_BUTTON_1_DOWN | RI_MOUSE_BUTTON_1_UP |
+		RI_MOUSE_BUTTON_2_DOWN | RI_MOUSE_BUTTON_2_UP |
+		RI_MOUSE_BUTTON_3_DOWN | RI_MOUSE_BUTTON_3_UP |
+		RI_MOUSE_BUTTON_4_DOWN | RI_MOUSE_BUTTON_4_UP |
+		RI_MOUSE_BUTTON_5_DOWN | RI_MOUSE_BUTTON_5_UP;
+
+	const bool has_motion = mouse.lLastX != 0 || mouse.lLastY != 0;
+	const bool has_buttons = (button_flags & all_button_flags) != 0;
+	const bool has_scroll = (button_flags & (RI_MOUSE_WHEEL | RI_MOUSE_HWHEEL)) != 0;
+
+	return ((block_mask & GAME_INPUT_BLOCK_MOUSE) && has_motion) ||
+		   ((block_mask & GAME_INPUT_BLOCK_MOUSE_BUTTONS) && has_buttons) ||
+		   ((block_mask & GAME_INPUT_BLOCK_SCROLL) && has_scroll);
+}
+
+static void ResetGameInputState()
+{
+	memset(forwarded_keys, 0, sizeof(forwarded_keys));
+	memset(captured_keys, 0, sizeof(captured_keys));
+	memset(forwarded_mouse_buttons, 0, sizeof(forwarded_mouse_buttons));
+	memset(captured_mouse_buttons, 0, sizeof(captured_mouse_buttons));
+}
+
+static LRESULT CALLBACK GameInputSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData)
+{
+	(void)dwRefData;
+
+	// No key-up is guaranteed after focus is lost, so clear local bookkeeping.
+	if (uMsg == WM_KILLFOCUS || (uMsg == WM_ACTIVATEAPP && !wParam))
+	{
+		ResetGameInputState();
+		return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+	}
+
+	if (uMsg == WM_NCDESTROY)
+	{
+		ResetGameInputState();
+		RemoveWindowSubclass(hWnd, GameInputSubclassProc, uIdSubclass);
+		return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+	}
+
+	const uint32_t game_input_block_mask = GetGameInputBlockMask();
+	const bool block_keyboard = (game_input_block_mask & GAME_INPUT_BLOCK_KEYBOARD) != 0;
+	const bool block_mouse_motion = (game_input_block_mask & GAME_INPUT_BLOCK_MOUSE) != 0;
+	const bool block_mouse_buttons = (game_input_block_mask & GAME_INPUT_BLOCK_MOUSE_BUTTONS) != 0;
+	const bool block_scroll = (game_input_block_mask & GAME_INPUT_BLOCK_SCROLL) != 0;
+
+	if (uMsg == WM_INPUT && game_input_block_mask != GAME_INPUT_BLOCK_NONE && IsRawInputBlocked(lParam, game_input_block_mask))
+	{
+		if (GET_RAWINPUT_CODE_WPARAM(wParam) == RIM_INPUT)
+			DefWindowProc(hWnd, uMsg, wParam, lParam);
+		return 0;
+	}
+
+	bool mouseButtonDown = false;
+	int mouseButton = GetMouseButtonIndex(uMsg, wParam, &mouseButtonDown);
+
+	if (mouseButton >= 0)
+	{
+		const LRESULT handledResult = mouseButton >= 3 ? TRUE : 0;
+
+		if (block_mouse_buttons)
+		{
+			if (mouseButtonDown)
+			{
+				if (captured_mouse_buttons[mouseButton])
+					return handledResult;
+
+				if (!forwarded_mouse_buttons[mouseButton])
+					captured_mouse_buttons[mouseButton] = true;
+
+				return handledResult;
+			}
+
+			if (captured_mouse_buttons[mouseButton])
+			{
+				captured_mouse_buttons[mouseButton] = false;
+				return handledResult;
+			}
+
+			if (forwarded_mouse_buttons[mouseButton])
+			{
+				forwarded_mouse_buttons[mouseButton] = false;
+				return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+			}
+
+			return handledResult;
+		}
+
+		if (mouseButtonDown)
+		{
+			if (captured_mouse_buttons[mouseButton])
+				return handledResult;
+			forwarded_mouse_buttons[mouseButton] = true;
+		}
+		else if (forwarded_mouse_buttons[mouseButton])
+		{
+			forwarded_mouse_buttons[mouseButton] = false;
+		}
+		else if (captured_mouse_buttons[mouseButton])
+		{
+			captured_mouse_buttons[mouseButton] = false;
+			return handledResult;
+		}
+	}
+
+	if (block_mouse_motion && IsMouseMotionMessage(uMsg))
+		return 0;
+
+	if (block_scroll && IsScrollMessage(uMsg))
+		return 0;
+
+	if (uMsg == WM_CONTEXTMENU)
+	{
+		const bool from_mouse = lParam != -1;
+		if ((from_mouse && block_mouse_buttons) || (!from_mouse && block_keyboard))
+			return 0;
+	}
+
+	// Keep the normal system close shortcut (Alt+F4) available.
+	if (uMsg == WM_SYSKEYDOWN && wParam == VK_F4)
+	{
+		forwarded_keys[VK_F4] = true;
+		return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+	}
+
+	if (block_keyboard)
+	{
+		switch (uMsg)
+		{
+		case WM_CHAR:
+		case WM_SYSCHAR:
+		case WM_DEADCHAR:
+		case WM_SYSDEADCHAR:
+			return 0;
+
+		case WM_UNICHAR:
+			return (wParam == UNICODE_NOCHAR) ? TRUE : 0;
+		}
+	}
+
+	if (uMsg == WM_KEYDOWN || uMsg == WM_SYSKEYDOWN)
+	{
+		UINT vk = static_cast<UINT>(wParam);
+		if (vk < 256 && captured_keys[vk])
+			return 0;
+
+		if (block_keyboard)
+		{
+			if (vk < 256 && !forwarded_keys[vk])
+				captured_keys[vk] = true;
+			return 0;
+		}
+
+		if (vk < 256)
+			forwarded_keys[vk] = true;
+	}
+
+	if (uMsg == WM_KEYUP || uMsg == WM_SYSKEYUP)
+	{
+		UINT vk = static_cast<UINT>(wParam);
+		if (vk < 256)
+		{
+			if (captured_keys[vk])
+			{
+				captured_keys[vk] = false;
+				return 0;
+			}
+
+			if (forwarded_keys[vk])
+			{
+				forwarded_keys[vk] = false;
+				return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+			}
+
+			if (block_keyboard)
+				return 0;
+		}
+		else if (block_keyboard)
+			return 0;
+	}
+
+	return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+}
+
+static void InstallGameInputSubclass(HWND hWnd)
+{
+	if (!hWnd || !IsWindow(hWnd))
+		return;
+
+	DWORD_PTR existingData = 0;
+
+	if (GetWindowSubclass(hWnd, GameInputSubclassProc, GAME_INPUT_SUBCLASS_ID, &existingData))
+		return;
+
+	if (SetWindowSubclass(hWnd, GameInputSubclassProc, GAME_INPUT_SUBCLASS_ID, 0))
+		LogInfo("Game Input: WndProc subclass installed on %p\n", hWnd);
+	else
+		LogInfo("Game Input: Failed to install WndProc subclass on %p\n", hWnd);
+}
 
 // This class is for a different approach than the wrapping of the system objects
 // like we do with ID3D11Device for example.  When we wrap a COM object like that,
@@ -596,6 +918,7 @@ HRESULT __stdcall Hooked_CreateSwapChainForHwnd(
 		goto out_release;
 	}
 
+	InstallGameInputSubclass(G->hWnd);
 	wrap_factory2_swap_chain(hackerDevice, ppSwapChain);
 
 	LogInfo("->return result %#x\n", hr);
@@ -862,6 +1185,7 @@ HRESULT __stdcall Hooked_CreateSwapChain(
 		goto out_release;
 	}
 
+	InstallGameInputSubclass(G->hWnd);
 	IDXGISwapChain *retChain = ppSwapChain ? *ppSwapChain : nullptr;
 	LogInfo("  CreateSwapChain returned handle = %p\n", retChain);
 	analyse_iunknown(retChain);
